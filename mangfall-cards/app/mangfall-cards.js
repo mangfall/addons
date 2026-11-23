@@ -3428,6 +3428,234 @@ class MangfallSystemCard extends MangfallBase {
   }
 }
 
+/* ================= 27 · „Reicht noch … Tage“ (LEVEL, Verhaltenstest ND1 – Entwurf) =================
+ * Liest einen vorhandenen Füllstandssensor (Liter) und rechnet aus dem lokalen Verlauf „reicht noch ca. N Tage“ mit Spanne.
+ * Zu wenig Daten → ehrlich „noch unsicher“. Keine Netzwerkaufrufe, nichts wird gesammelt oder gesendet.
+ * Einziger Speicher: ein Zähler „Karte geöffnet / Zahl angetippt“ im Browser dieses Geräts, nur in den Karten-Einstellungen sichtbar. */
+const RC_WINDOW = 14, RC_MIN_DAYS = 3, RC_SPREAD = 3, RC_KEY = "mangfall_reach_counter", RC_HOUR = 36e5, RC_DAY = 864e5;
+
+/* Reine Rechnung, ohne Home Assistant testbar. pts = [{t (ms), l (Liter)}], now in ms.
+ * Verbrauch je 24 h = Absinken des Füllstands + alles, was stündlich als Sprung nach oben kam (Regen, Nachfüllen) – so verfälscht Zulauf die Rechnung nicht.
+ * Spanne = ruhigster bis stärkster Tag (20./80. Perzentil), mindestens ±10 % (bei weniger als 7 Tagen ±20 %). Künftiger Regen ist nicht eingerechnet. */
+function reachForecast(raw, now = Date.now(), o = {}) {
+  const win = o.window || RC_WINDOW, need = o.minDays || RC_MIN_DAYS;
+  const P = (raw || []).filter((p) => isFinite(p.t) && isFinite(p.l) && p.t <= now).sort((a, b) => a.t - b.t);
+  const out = { status: "unsure", reason: "none", n: 0, need, win, buckets: [], liters: o.liters ?? (P.length ? P[P.length - 1].l : null), inflow24: 0, perDay: null };
+  if (!P.length) return out;
+  const at = (t) => {   // Füllstand zur Zeit t: letzter Wert davor (Binärsuche), vor dem ersten Wert der erste
+    let a = 0, b = P.length - 1, r = -1;
+    while (a <= b) { const m = (a + b) >> 1; if (P[m].t <= t) { r = m; a = m + 1; } else b = m - 1; }
+    return P[Math.max(r, 0)].l;
+  };
+  let peak = 0; for (const p of P) if (p.l > peak) peak = p.l;
+  const noise = Math.max(0.3, peak * 0.002), first = P[0].t, last = P[P.length - 1].t;
+  for (let k = 0; k < win; k++) {
+    const t1 = now - k * RC_DAY, t0 = t1 - RC_DAY;
+    if (first > t0 + 6 * RC_HOUR || last <= t0) continue;   // Tag liegt vor dem ersten Wert oder der Sensor war danach stumm → nicht auswertbar
+    const v = []; for (let h = 0; h <= 24; h++) v.push(at(t0 + h * RC_HOUR));
+    let inflow = 0; for (let h = 1; h <= 24; h++) { const d = v[h] - v[h - 1]; if (d > noise) inflow += d; }
+    out.buckets.unshift({ k, t0, t1, usage: Math.max(0, v[0] - v[24] + inflow), inflow });   // älteste zuerst
+  }
+  out.n = out.buckets.length; out.inflow24 = out.buckets.length && out.buckets[out.buckets.length - 1].k === 0 ? out.buckets[out.buckets.length - 1].inflow : 0;
+  const L = out.liters;
+  if (L != null && L <= noise) { out.status = "empty"; return out; }
+  if (out.n < need) { out.reason = "few"; return out; }
+  const S = out.buckets.map((b) => b.usage).sort((a, b) => a - b), q = (p) => { const x = (S.length - 1) * p, i = Math.floor(x); return S[i] + (S[Math.min(i + 1, S.length - 1)] - S[i]) * (x - i); };
+  const med = q(0.5), mean = S.reduce((a, b) => a + b, 0) / S.length, tiny = 0.5, rel = out.n < 7 ? 0.2 : 0.1;
+  out.perDay = med;
+  if (med < tiny) { if (mean >= tiny) { out.reason = "irregular"; return out; } out.status = "long"; return out; }
+  const hiU = Math.max(q(0.8), med * (1 + rel)), loU = Math.min(q(0.2), med * (1 - rel));
+  if (loU <= 0 || hiU / loU > RC_SPREAD) { out.reason = "irregular"; return out; }
+  out.days = L / med; out.lo = L / hiU; out.hi = L / loU;
+  out.status = out.days > 90 ? "long" : "ok"; out.reason = "";
+  return out;
+}
+const rcDays = (d) => (d < 1 ? "< 1" : fmt(Math.round(d)));
+
+/* Lokaler Zähler: nur dieser Browser, nichts verlässt das Gerät. „geöffnet“ höchstens einmal je 10 min. */
+const rcStore = () => { try { return globalThis.localStorage || null; } catch (e) { return null; } };
+const rcRead = () => { try { const o = JSON.parse(rcStore()?.getItem(RC_KEY) || "null"); if (o && isFinite(o.opened) && isFinite(o.tapped)) return o; } catch (e) { /* leer */ } return { opened: 0, tapped: 0, since: null, lastOpen: 0 }; };
+const rcWrite = (c) => { try { rcStore()?.setItem(RC_KEY, JSON.stringify(c)); } catch (e) { /* Speicher gesperrt: Karte läuft trotzdem */ } return c; };
+function rcBump(kind, now = Date.now()) {
+  const c = rcRead();
+  if (kind === "opened") { if (now - (c.lastOpen || 0) < 6e5) return c; c.lastOpen = now; }
+  c[kind] = (c[kind] || 0) + 1; c.since = c.since || now;
+  return rcWrite(c);
+}
+const rcReset = () => { try { rcStore()?.removeItem(RC_KEY); } catch (e) { /* nichts zu löschen */ } };
+const rcSummary = (c = rcRead()) => `Karte geöffnet: ${c.opened}× · Zahl angetippt: ${c.tapped}×` + (c.since ? ` · seit ${new Date(c.since).toLocaleDateString("de-DE")}` : " · noch nichts gezählt");
+const RC_WHY = { few: (f) => `Erst ${f.n} von ${f.need} Tagen Verlauf – ab ${f.need} Tagen rechne ich.`, irregular: () => "Der Verbrauch schwankt zu stark für eine ehrliche Zahl.", none: () => "Noch kein Verlauf vom Sensor." };
+
+class MangfallReachEditor extends HTMLElement {
+  setConfig(config) { this._config = { ...config }; this._draw(); }
+  set hass(h) { this._hass = h; if (this._form) this._form.hass = h; }
+  _draw() {
+    if (!this._config) return;
+    if (!this.shadowRoot) {
+      this.attachShadow({ mode: "open" });
+      this.shadowRoot.innerHTML = `<style>
+        :host { display: block; }
+        .wait { font-size: 13px; color: var(--secondary-text-color); padding: 8px 0; }
+        .use { margin-top: 16px; padding: 12px; border-radius: 12px; background: var(--secondary-background-color, rgba(127,127,127,.08)); font-size: 13px; line-height: 1.45; color: var(--primary-text-color); }
+        .use b { display: block; font-weight: 600; margin-bottom: 4px; } .use small { display: block; margin-top: 6px; color: var(--secondary-text-color); font-size: 12px; }
+        .use button { margin-top: 8px; border: none; border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 12.5px; cursor: pointer; color: var(--primary-text-color); background: color-mix(in srgb, var(--primary-text-color) 8%, transparent); }</style>
+        <div class="host"><div class="wait">Einstellungen werden geladen …</div></div>
+        <div class="use"><b>Nutzung auf diesem Gerät</b><span class="cnt"></span>
+          <small>Nur in diesem Browser gespeichert und nirgends hingesendet. Wer beim Pilot mitmacht, kann die Zahlen freiwillig vorlesen oder abfotografieren.</small>
+          <button type="button" data-reset>Zähler zurücksetzen</button></div>`;
+      this.shadowRoot.querySelector("[data-reset]")?.addEventListener("click", () => { rcReset(); this._draw(); });
+      this._mountForm();
+    }
+    const cnt = this.shadowRoot.querySelector(".cnt"); if (cnt) cnt.textContent = rcSummary();
+    if (this._form) this._form.data = this._config;
+  }
+  _mountForm() {
+    const make = () => {
+      if (this._form) return;
+      const f = MangfallReachCard.getConfigForm(), form = document.createElement("ha-form");
+      form.schema = f.schema; form.computeLabel = f.computeLabel; form.computeHelper = f.computeHelper;
+      form.hass = this._hass; form.data = this._config;
+      form.addEventListener("value-changed", (ev) => {
+        ev.stopPropagation(); this._config = { ...this._config, ...ev.detail.value };
+        this.dispatchEvent(new CustomEvent("config-changed", { detail: { config: this._config }, bubbles: true, composed: true }));
+      });
+      const host = this.shadowRoot.querySelector(".host"); host.innerHTML = ""; host.appendChild(form); this._form = form;
+    };
+    if (customElements.get("ha-form")) return make();
+    customElements.whenDefined("ha-form").then(make);
+    setTimeout(() => { if (!this._form) { const w = this.shadowRoot.querySelector(".wait"); if (w) w.textContent = "Die Einstellungen erscheinen, sobald Home Assistant den Editor geladen hat. Alternativ im Code-Editor eintragen."; } }, 4000);
+  }
+}
+
+class MangfallReachCard extends MangfallBase {
+  static product = "LEVEL";
+  static defaults = { name: "Wasservorrat", entity: "", capacity: null };
+  static getConfigElement() { return document.createElement("mangfall-reach-card-editor"); }
+  static getStubConfig(hass) { return { entity: FIND.level(hass) }; }
+  static getConfigForm() {
+    return {
+      schema: [
+        { name: "entity", selector: sensorSel() },
+        { name: "capacity", selector: { number: { min: 0.5, max: 100000, step: "any", unit_of_measurement: "L", mode: "box" } } },
+        { name: "name", selector: { text: {} } },
+        { name: "show_branding", selector: { boolean: {} } },
+      ],
+      computeLabel: (s) => ({ entity: "Füllstand", capacity: "Fassungsvermögen", name: "Name", show_branding: "MANGFALL-Zeichen anzeigen" }[s.name]),
+      computeHelper: (s) => ({ entity: "Der Sensor deiner Zisterne oder deines Tanks in Litern.",
+        capacity: "Nur nötig, wenn der Sensor Prozent meldet: wie viele Liter passen hinein?" }[s.name]),
+    };
+  }
+  _check() { this._pts = null; this._fetchedAt = 0; this._fc = null; }
+  connectedCallback() { rcBump("opened"); }
+  _auto(c, hass) { if (!c.entity) c.entity = FIND.level(hass); return c; }
+  _watch() { return [this._config.entity].filter(Boolean); }
+  getCardSize() { return 4; }
+  _onHass() { if (this._config.entity && Date.now() - (this._fetchedAt || 0) > 6e5) this._fetch(); }
+  _toLiters(raw, unit) {
+    const v = parseFloat(raw); if (isNaN(v)) return null;
+    const u = (unit || "").trim().toLowerCase();
+    if (u === "l" || u === "liter") return v;
+    if (u === "m³" || u === "m3") return v * 1000;
+    if (u === "%" && this._config.capacity) return (v / 100) * this._config.capacity;
+    return null;
+  }
+  async _fetch() {
+    if (!this._hass?.callWS || this._fetching) return;
+    this._fetching = true; this._fetchedAt = Date.now();
+    try {
+      const id = this._config.entity, end = new Date(), start = new Date(+end - RC_WINDOW * RC_DAY), unit = this._hass.states[id]?.attributes.unit_of_measurement;
+      const res = await this._hass.callWS({ type: "history/history_during_period", start_time: start.toISOString(), end_time: end.toISOString(), entity_ids: [id], minimal_response: true, no_attributes: true });
+      this._pts = (res?.[id] || []).map((r) => ({ t: r.lu ? r.lu * 1000 : toMs(r.last_updated || r.last_changed), l: this._toLiters(r.s ?? r.state, unit) })).filter((p) => p.l !== null && isFinite(p.t));
+      this._err = false;
+    } catch (e) { this._pts = this._pts || []; this._err = true; this._fetchedAt = Date.now() - 6e5 + 3e4; }   // Fehler: in 30 s erneut
+    this._fetching = false; this._lastKey = null; this._render();
+  }
+  _liters() { const st = this._hass.states[this._config.entity]; return st ? this._toLiters(st.state, st.attributes.unit_of_measurement) : null; }
+  _toggleSheet(k) {
+    this._sheet = this._sheet === k ? null : k; this._sheetAnim = !!this._sheet;
+    if (this._sheet) rcBump("tapped");
+    this._lastKey = null; this._render();
+  }
+  _render() {
+    if (!this._config || !this._hass) return;
+    const c = this._config, st = this._hass.states[c.entity];
+    if (!c.entity) return this._setup(c.name, "Ich habe keinen Füllstandssensor gefunden.");
+    if (!st || ["unavailable", "unknown"].includes(st.state)) return this._missing(c.name, st ? `${st.attributes.friendly_name || c.entity} meldet sich gerade nicht.` : `„${c.entity}“ gibt es nicht mehr – bitte neu wählen.`);
+    const liters = this._liters();
+    if (liters === null) return this._setup(c.name, unitOf(st) === "%" ? "Dein Sensor meldet Prozent. Trag noch ein, wie viele Liter hineinpassen („Fassungsvermögen“)." : "Dein Sensor meldet keine Liter. Bitte einen Sensor in Litern wählen.");
+    const now = Date.now();
+    this._fc = this._pts ? reachForecast([...this._pts, { t: now, l: liters }], now, { liters }) : null;
+    const f = this._fc;
+    let state = { key: "info", label: "Wird geladen", icon: "mdi:timer-sand" }, label = "Reicht noch …", big, sub = "";
+    if (f) {
+      if (f.status === "ok") {
+        state = f.days < 3 ? { key: "crit", label: "Bald leer", icon: "mdi:alert-octagon" } : f.days < 7 ? { key: "low", label: "Wird knapp", icon: "mdi:alert" } : { key: "ok", label: "Reicht", icon: "mdi:check-circle" };
+        label = "Reicht noch ca."; big = `<span class="num">${rcDays(f.days)}</span><span class="u">Tage</span>`;
+        const a = rcDays(f.lo), b = rcDays(f.hi); sub = `wahrscheinlich ${a === b ? a : a + "–" + b} Tage · aus ${f.n} Tagen Verlauf · ohne neuen Regen`;
+      } else if (f.status === "long") {
+        state = { key: "ok", label: "Reicht lange", icon: "mdi:check-circle" }; label = "Reicht noch"; big = `<span class="num">&gt; 90</span><span class="u">Tage</span>`; sub = "kaum Verbrauch · aus " + f.n + " Tagen Verlauf";
+      } else if (f.status === "empty") {
+        state = { key: "crit", label: "Leer", icon: "mdi:alert-octagon" }; label = "Reicht noch"; big = `<span class="num sm">leer</span>`; sub = "Der Füllstand ist bei null.";
+      } else {
+        state = { key: "info", label: "Noch unsicher", icon: "mdi:help-circle-outline" }; big = `<span class="num sm">noch unsicher</span>`; sub = (RC_WHY[f.reason] || RC_WHY.none)(f);
+      }
+    } else { big = `<span class="num sm">…</span>`; sub = this._err ? "Verlauf nicht abrufbar." : "Verlauf wird geladen …"; }
+    const ok = f && (f.status === "ok" || f.status === "long"), inflow = f && f.n ? f.inflow24 : null;
+    this._shell(state.key, `
+      ${this._head(c.name, state)}
+      <div class="rl">${label}</div>
+      <div class="big tap" data-sheet="f">${big}</div>
+      <div class="muted tap" data-sheet="d">${sub}</div>
+      ${this._tiles([
+        { label: "Füllstand", value: fmtL(liters), unit: "L", sub: "jetzt", icon: "mdi:water", sheet: "l" },
+        { label: "Verbrauch", value: ok ? fmtL(f.perDay) : "–", unit: "L/Tag", sub: ok ? `typisch, ${f.n} Tage` : "zu wenig Verlauf", icon: "mdi:water-minus", sheet: "u" },
+        { label: "Zulauf", value: inflow === null ? "–" : inflow > 0 ? "+" + fmtL(inflow) : "0", unit: "L", sub: "letzte 24 h", icon: "mdi:weather-pouring", sheet: "i" },
+      ])}`, `
+      .rl { margin-top: 10px; font-size: 13px; color: var(--secondary-text-color); }
+      .big { margin-top: 2px; } .num.sm { font-size: 26px; letter-spacing: -.01em; }
+      .tap { border-radius: 8px; transition: background .15s; } .tap:hover { background: color-mix(in srgb, var(--primary-text-color) 5%, transparent); }
+      .shfan { fill: var(--mc-state); opacity: .16; }`);
+  }
+  /* Verlaufsfeld: jede Zahl zeigt ihren Verlauf direkt in der Karte (Karten-Regel) */
+  _extraSheet(k) {
+    const f = this._fc, c = this._config, liters = this._liters();
+    if (!f || liters === null) return this._frame("Verlauf", `<div class="shw">Verlauf wird geladen …</div>`, c.entity);
+    const now = Date.now(), W = 300, H = 72, pts = [...(this._pts || []), { t: now, l: liters }].filter((p) => p.t >= now - RC_WINDOW * RC_DAY).sort((a, b) => a.t - b.t);
+    const titles = { f: "Reicht noch", l: "Füllstand", u: "Verbrauch je Tag", i: "Zulauf je Tag", d: "So rechne ich" };
+    if (k === "d") {
+      return this._frame(titles.d, `<div class="shs">Grundlage ist der Verlauf des Sensors der letzten ${RC_WINDOW} Tage, ausgewertet in Tagesabschnitten (jetzt minus 24 h und so weiter), <b>${f.n}</b> davon brauchbar; ab <b>${f.need}</b> rechne ich.
+        Verbrauch = Absinken des Füllstands; Zulauf (Regen, Nachfüllen) rechne ich heraus. Die Spanne reicht vom ruhigsten bis zum stärksten Tag, mindestens ±10 %.
+        Künftiger Regen ist nicht eingerechnet. Diese Karte sendet nichts und sammelt nichts; nur ein Zähler in den Einstellungen bleibt auf diesem Gerät.</div>`, c.entity);
+    }
+    if (pts.length < 2 && (k === "l" || k === "f")) return this._frame(titles[k], `<div class="shw">Noch kein Verlauf – erscheint, sobald der Sensor Werte liefert.</div>`, c.entity);
+    if (k === "u" || k === "i") {
+      const bs = f.buckets, key = k === "u" ? "usage" : "inflow";
+      if (!bs.length) return this._frame(titles[k], `<div class="shw">Noch keine vollen Tage im Verlauf.</div>`, c.entity);
+      const mx = Math.max(...bs.map((b) => b[key]), 1), bw = W / Math.max(bs.length, 1), ref = k === "u" && f.perDay != null ? f.perDay : null;
+      const rects = bs.map((b, i) => { const h = Math.max(1.5, (b[key] / mx) * (H - 8)); return `<rect x="${(i * bw + bw * 0.15).toFixed(1)}" y="${(H - h).toFixed(1)}" width="${(bw * 0.7).toFixed(1)}" height="${h.toFixed(1)}" class="shb"><title>${new Date(b.t1).toLocaleDateString("de-DE", { weekday: "short", day: "numeric", month: "short" })}: ${fmtL(b[key])} L</title></rect>`; }).join("");
+      const line = ref ? `<line x1="0" x2="${W}" y1="${(H - (ref / mx) * (H - 8)).toFixed(1)}" y2="${(H - (ref / mx) * (H - 8)).toFixed(1)}" class="sha2"/>` : "";
+      const tot = bs.reduce((a, b) => a + b[key], 0);
+      return this._frame(titles[k], `<svg class="shbars" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">${rects}${line}</svg>
+        <div class="shx"><span>vor ${bs.length} Tagen</span><span>jetzt</span></div>
+        <div class="shs">${k === "u" ? `Typisch <b>${ref != null ? fmtL(ref) : "–"} L</b> am Tag${f.status === "unsure" ? " – noch zu wenig für eine Prognose" : ""} · Stärkster Tag <b>${fmtL(mx)} L</b>` : `Zusammen <b>${fmtL(tot)} L</b> in ${bs.length} Tagen · Größter Tag <b>${fmtL(mx)} L</b>`}</div>`, c.entity);
+    }
+    // k === "l" oder "f": Füllstand mit Verlauf, bei „f“ zusätzlich die Spanne bis leer
+    const fan = k === "f" && f.status === "ok", horizon = fan ? Math.min(90, Math.max(2, Math.ceil(f.hi * 1.05))) : 0, t0 = now - RC_WINDOW * RC_DAY, tE = now + horizon * RC_DAY;
+    const mxL = Math.max(...pts.map((p) => p.l), liters) * 1.05 || 1, X = (t) => (((t - t0) / (tE - t0 || 1)) * W).toFixed(1), Y = (v) => (H - 4 - (Math.max(0, v) / mxL) * (H - 10)).toFixed(1);
+    let p = `M ${X(pts[0].t)} ${Y(pts[0].l)}`; for (let i = 1; i < pts.length; i++) p += ` H ${X(pts[i].t)} V ${Y(pts[i].l)}`;
+    let extra = "";
+    if (fan) {
+      const endAt = (d) => (d <= horizon ? [now + d * RC_DAY, 0] : [tE, liters * (1 - horizon / d)]), [a, b] = [endAt(f.lo), endAt(f.hi)], m = endAt(f.days);
+      extra = `<path d="M ${X(now)} ${Y(liters)} L ${X(a[0])} ${Y(a[1])} L ${X(b[0])} ${Y(b[1])} Z" class="shfan"/><path d="M ${X(now)} ${Y(liters)} L ${X(m[0])} ${Y(m[1])}" class="shf"/><line x1="${X(now)}" x2="${X(now)}" y1="4" y2="${H}" class="sh0"/>`;
+    }
+    const msg = k === "l" ? `Jetzt <b>${fmtL(liters)} L</b> · Höchstwert <b>${fmtL(Math.max(...pts.map((q) => q.l)))} L</b> · Tiefstwert <b>${fmtL(Math.min(...pts.map((q) => q.l)))} L</b>`
+      : fan ? `Reicht noch ca. <b>${rcDays(f.days)} Tage</b>, wahrscheinlich <b>${rcDays(f.lo)}–${rcDays(f.hi)}</b>. Leer etwa am <b>${new Date(now + f.days * RC_DAY).toLocaleDateString("de-DE", { weekday: "short", day: "numeric", month: "short" })}</b>, wenn kein Regen kommt.`
+      : f.status === "long" ? "Bei diesem Verbrauch reicht es über 90 Tage." : `Noch unsicher: ${(RC_WHY[f.reason] || RC_WHY.none)(f)}`;
+    return this._frame(titles[k], `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="${p} H ${X(now)} V ${H} H ${X(pts[0].t)} Z" class="sha"/><path d="${p} H ${X(now)}" class="shl"/>${extra}</svg>
+      <div class="shx"><span>vor ${RC_WINDOW} Tagen</span><span>${fan ? `in ${horizon} Tagen` : "jetzt"}</span></div><div class="shs">${msg}</div>`, c.entity);
+  }
+}
+
 /* ================= Registrierung ================= */
 const CARDS = [
   ["mangfall-level-card", MangfallLevelCard, "MANGFALL · Zisterne & Tank", "Animierter Tank mit Reichweite, Verbrauch, Regen-Zulauf und Ersparnis."],
@@ -3455,8 +3683,10 @@ const CARDS = [
   ["mangfall-air-card", MangfallAirCard, "MANGFALL · Luftqualität", "CO₂, Feinstaub und VOC je Raum mit klarer Lüftungsempfehlung."],
   ["mangfall-calendar-card", MangfallCalendarCard, "MANGFALL · Termine", "Die nächsten Termine aus allen Kalendern, Heute und Morgen klar getrennt."],
   ["mangfall-system-card", MangfallSystemCard, "MANGFALL · Haus-Check", "Updates, Backup, Geräte offline und Speicherplatz – „Alles in Ordnung“ oder eine kurze Liste."],
+  ["mangfall-reach-card", MangfallReachCard, "MANGFALL · Reicht noch … Tage (Entwurf)", "Wie viele Tage das Wasser noch reicht, aus dem Verlauf deines Füllstandssensors, mit Spanne – oder ehrlich „noch unsicher“."],
   ["mangfall-flat-card", MangfallFlatCard, "MANGFALL · Wasserwaage (FLAT)", "Wohnwagen oder Wohnmobil gerade stellen: welches Rad wie viele Zentimeter Keil braucht."],
 ];
+if (!customElements.get("mangfall-reach-card-editor")) customElements.define("mangfall-reach-card-editor", MangfallReachEditor);
 if (!customElements.get("mangfall-level-card-editor")) customElements.define("mangfall-level-card-editor", MangfallLevelEditor);
 window.customCards = window.customCards || [];
 for (const [tag, cls, name, description] of CARDS) {

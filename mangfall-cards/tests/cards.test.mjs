@@ -12,7 +12,7 @@ globalThis.customElements = { get: (t) => defs[t], define: (t, c) => (defs[t] = 
 globalThis.CustomEvent = class { constructor(t, o) { this.type = t; Object.assign(this, o); } };
 globalThis.document = { createElement: (t) => (defs[t] ? new defs[t]() : { tag: t, addEventListener() {} }) };
 const SRC = fs.readFileSync(process.argv[2] || HERE + "../app/mangfall-cards.js", "utf8"), snap = JSON.parse(fs.readFileSync(process.argv[3] || HERE + "fixtures/haushalt.json", "utf8"));
-const names = "MangfallFlatCard MangfallHomeCard MangfallCoverCard MangfallSecurityCard MangfallCameraCard MangfallMediaCard MangfallActionsCard MangfallConsumersCard MangfallAirCard MangfallCalendarCard MangfallSystemCard aplState cleanName MangfallEnergyCard MangfallLevelCard MangfallBatteryCard MangfallEnergyHistoryCard MangfallWasteCard MangfallWeatherCard MangfallPresenceCard MangfallLightsCard MangfallVacuumCard MangfallPriceCard MangfallEvCard MangfallHeatingCard FIND ehBuild ehPrefs ehSplit ehRange priceSeries priceScale priceHours cheapest wasteFromSensor weatherSay tankSvg TANKS segLevel energySeries24 fmtL MC_VERSION CARDS".split(" ");
+const names = "MangfallFlatCard MangfallHomeCard MangfallCoverCard MangfallSecurityCard MangfallCameraCard MangfallMediaCard MangfallActionsCard MangfallConsumersCard MangfallAirCard MangfallCalendarCard MangfallSystemCard aplState cleanName MangfallEnergyCard MangfallLevelCard MangfallBatteryCard MangfallEnergyHistoryCard MangfallWasteCard MangfallWeatherCard MangfallPresenceCard MangfallLightsCard MangfallVacuumCard MangfallPriceCard MangfallEvCard MangfallHeatingCard FIND ehBuild ehPrefs ehSplit ehRange priceSeries priceScale priceHours cheapest wasteFromSensor weatherSay tankSvg TANKS segLevel energySeries24 fmtL MC_VERSION CARDS MangfallReachCard MangfallReachEditor reachForecast rcBump rcRead rcReset rcSummary RC_KEY".split(" ");
 (0, eval)(SRC + `\nglobalThis.__C = {${names.join(",")}};`);
 const K = globalThis.__C;
 let fails = 0; const ok = (c, m) => { if (!c) { fails++; console.log("  FEHLER:", m); } };
@@ -361,6 +361,100 @@ const lvM = mk(K.MangfallLevelCard, { entity: "sensor.zisterne_fullgrad", capaci
 ok(html(lvM).includes("data-measure") && txt(lvM).includes("Jetzt messen"), "Zisterne: Knopf Jetzt messen");
 hLv.states["binary_sensor.zisterne_pumpe"] = st("binary_sensor.zisterne_pumpe", "on", { device_class: "running" }); lvM._lastKey = null; lvM.hass = { ...hLv };
 ok(txt(lvM).includes("Misst gerade"), "Zisterne: während Messung „Misst gerade“");
+
+/* ---------- „Reicht noch … Tage“ (ND1): Verhalten mit synthetischem Verlauf, ohne LEVEL-Hardware ---------- */
+console.log("\n== Reicht noch (Verhaltenstest ND1) ==");
+{
+  const DAY = 864e5, HOUR = 36e5, NOW = Date.UTC(2026, 10, 23, 12, 0, 0);
+  // Verlauf alle 30 min, Verbrauch in Litern je Tag (Zahl oder Funktion des Tages), Regen als Zulauf, leichtes Sensorrauschen (±0,4 L)
+  const synth = ({ now = NOW, days = 14, perDay = 80, start = 2400, step = 30, rain = [] }) => {
+    const pts = []; let L = start; const n = Math.round((days * 1440) / step);
+    for (let i = 0; i <= n; i++) {
+      const t = now - days * DAY + i * step * 60000, dayIdx = Math.floor((i * step) / 1440);
+      if (i > 0) {
+        L -= ((typeof perDay === "function" ? perDay(dayIdx) : perDay) * step) / 1440;
+        for (const r of rain) { const a = now - r.daysAgo * DAY, z = a + r.hours * HOUR; if (t > a && t <= z) L += (r.liters * step * 60000) / (r.hours * HOUR); }
+        L = Math.max(0, L);
+      }
+      pts.push({ t, l: L + 0.4 * Math.sin(i * 1.7) });
+    }
+    return pts;
+  };
+  const fin = (pts) => pts[pts.length - 1].l;
+
+  // 1. Verbrauch konstant
+  const a = synth({}), fa = K.reachForecast(a, NOW), want = fin(a) / 80;
+  console.log(`konstant: Füllstand ${fin(a).toFixed(0)} L → ${fa.days?.toFixed(1)} Tage (${fa.lo?.toFixed(1)}–${fa.hi?.toFixed(1)}), erwartet ${want.toFixed(1)}`);
+  ok(fa.status === "ok" && Math.abs(fa.days - want) < 0.8, "konstant: Prognose nahe " + want.toFixed(1) + ", war " + fa.days);
+  ok(fa.lo < fa.days && fa.days < fa.hi && fa.lo >= want * 0.8 && fa.hi <= want * 1.25, "konstant: Spanne eng um den Wert: " + fa.lo + "–" + fa.hi);
+  ok(fa.n === 14 && Math.abs(fa.perDay - 80) < 4, "konstant: 14 Tage, ~80 L/Tag: " + fa.n + " / " + fa.perDay);
+
+  // 2. Regen-Zulauf: starker Guss, Nieselregen und ein Guss in den letzten 24 h – darf die Prognose nicht verfälschen
+  const rain = [{ daysAgo: 9, liters: 450, hours: 3 }, { daysAgo: 6, liters: 120, hours: 10 }, { daysAgo: 0.6, liters: 200, hours: 2 }];
+  const b = synth({ start: 3000, rain }), fb = K.reachForecast(b, NOW), wantB = fin(b) / 80, naive = fin(b) / ((b[0].l - fin(b)) / 14);
+  console.log(`Regen: Füllstand ${fin(b).toFixed(0)} L → ${fb.days?.toFixed(1)} Tage, Zulauf 24 h ${fb.inflow24.toFixed(0)} L; naive Steigung ergäbe ${naive.toFixed(1)}`);
+  ok(Math.abs(naive - wantB) / wantB > 0.2, "Testfall prüft etwas: die naive Netto-Steigung wäre >20 % daneben (" + naive.toFixed(1) + " vs " + wantB.toFixed(1) + ")");
+  ok(fb.status === "ok" && Math.abs(fb.days - wantB) / wantB < 0.06, "Regen: Prognose bleibt bei " + wantB.toFixed(1) + ", war " + fb.days);
+  ok(Math.abs(fb.inflow24 - 200) < 15, "Regen: Zulauf der letzten 24 h ≈ 200 L, war " + fb.inflow24);
+  ok(fb.lo < wantB && wantB < fb.hi, "Regen: wahrer Wert liegt in der Spanne");
+
+  // 3. Zu wenig Daten: ehrlich „noch unsicher“, nie eine Zahl
+  for (const [name, d] of [["2,5 Tage", 2.5], ["6 Stunden", 0.25]]) {
+    const f = K.reachForecast(synth({ days: d }), NOW); console.log(`zu wenig (${name}): ${f.status}/${f.reason}, ${f.n} Tage`);
+    ok(f.status === "unsure" && f.reason === "few" && f.days === undefined, "zu wenig Daten (" + name + "): " + JSON.stringify({ s: f.status, r: f.reason, d: f.days }));
+  }
+  const f0 = K.reachForecast([], NOW); ok(f0.status === "unsure" && f0.reason === "none", "ohne Verlauf: unsicher");
+  const f3 = K.reachForecast(synth({ days: 3 }), NOW); ok(f3.status === "ok" && f3.n === 3, "genau 3 Tage reichen: " + f3.status + " n=" + f3.n);
+  ok(f3.hi / f3.lo > fa.hi / fa.lo, "wenig Daten → breitere Spanne als bei 14 Tagen");
+  const irr = K.reachForecast(synth({ perDay: (d) => (d % 2 ? 300 : 0) }), NOW);
+  ok(irr.status === "unsure" && irr.reason === "irregular", "stark schwankender Verbrauch → unsicher statt falsch genau: " + irr.status + "/" + irr.reason);
+
+  // 4. Grenzfälle
+  ok(K.reachForecast(synth({ perDay: 0 }), NOW).status === "long", "kein Verbrauch → „> 90 Tage“");
+  ok(K.reachForecast(synth({ perDay: 100, start: 1400 }), NOW).status === "empty", "leerer Tank → leer");
+
+  // 5. Karte in Home Assistant: nur Verlauf lesen, keine Netzwerkaufrufe, jede Zahl antippbar
+  const store = {}; globalThis.localStorage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => (store[k] = String(v)), removeItem: (k) => delete store[k] };
+  let fetchCalls = 0; globalThis.fetch = () => { fetchCalls++; throw new Error("Netzwerkaufruf!"); };
+  const wsTypes = [], real = Date.now();
+  const mkHass = (pts, level) => H([st("sensor.zisterne_fuellstand", level.toFixed(1), { unit_of_measurement: "L", friendly_name: "Zisterne Füllstand" })],
+    { ws: async (m) => { wsTypes.push(m.type); return { "sensor.zisterne_fuellstand": pts.map((p) => ({ lu: p.t / 1000, s: p.l.toFixed(1) })) }; } });
+  const ptsOk = synth({ now: real, start: 3000, rain: [{ daysAgo: 9, liters: 450, hours: 3 }] }), hOk = mkHass(ptsOk, fin(ptsOk));
+  const card = mk(K.MangfallReachCard, K.MangfallReachCard.getStubConfig(hOk), hOk); card.connectedCallback();
+  ok(html(card).includes("Verlauf wird geladen"), "Karte: erst „wird geladen“, dann Zahl"); await tick(); await tick();
+  const num = html(card).match(/class="num">(\d+)</)?.[1], wantUi = Math.round(fin(ptsOk) / 80);
+  console.log("Karte zeigt:", txt(card).slice(0, 170));
+  ok(html(card).includes("Reicht noch ca.") && Math.abs(+num - wantUi) <= 1, "Karte: „reicht noch ca. " + wantUi + " Tage“, zeigt " + num);
+  ok(/wahrscheinlich \d+–\d+ Tage/.test(txt(card)) && txt(card).includes("ohne neuen Regen"), "Karte: Spanne und Hinweis „ohne neuen Regen“ sichtbar");
+  ok(!/error|Fehler/i.test(html(card).replace(/<style>[\s\S]*?<\/style>/, "")), "Karte: kein Fehlerkasten");
+  const sheets = [...html(card).matchAll(/data-sheet="(\w)"/g)].map((m) => m[1]);
+  ok(["f", "d", "l", "u", "i"].every((k) => sheets.includes(k)), "jede Zahl antippbar: " + sheets.join(","));
+  for (const k of ["f", "l", "u", "i", "d"]) { card._toggleSheet(k); ok(html(card).includes('class="sheet in"') && (html(card).includes("<svg") || k === "d") && !html(card).includes("NaN"), "Verlaufsfeld " + k + " zeigt Verlauf"); }
+  card._toggleSheet("d"); ok(!html(card).includes('class="sheet'), "Verlaufsfeld schließt wieder");
+  ok(wsTypes.length >= 1 && wsTypes.every((t) => t === "history/history_during_period"), "nur lesende Abfrage des Verlaufs: " + [...new Set(wsTypes)]);
+  ok(hOk.calls.length === 0 && fetchCalls === 0, "keine Dienstaufrufe, kein fetch");
+  const srcNet = SRC.slice(SRC.indexOf("class MangfallReachCard"), SRC.indexOf("/* ================= Registrierung")).replace(/\/\*[\s\S]*?\*\//g, "");
+  ok(!/\bfetch\s*\(|XMLHttpRequest|sendBeacon|WebSocket\s*\(|callApi|callService|https?:\/\//.test(srcNet), "Quelltext der Karte enthält keine Netzwerk- oder Dienstaufrufe");
+
+  // Zu wenig Verlauf in der Karte
+  const ptsFew = synth({ now: real, days: 1.5, start: 600 }), hFew = mkHass(ptsFew, fin(ptsFew)), cFew = mk(K.MangfallReachCard, { entity: "sensor.zisterne_fuellstand" }, hFew); await tick(); await tick();
+  console.log("Karte (zu wenig Daten):", txt(cFew).slice(0, 140));
+  ok(txt(cFew).includes("noch unsicher") && txt(cFew).includes("Erst 1 von 3 Tagen") && !html(cFew).includes("Reicht noch ca."), "Karte: „noch unsicher“ statt Zahl: " + txt(cFew).slice(0, 140));
+  cFew._toggleSheet("f"); ok(html(cFew).includes("Noch unsicher") && !html(cFew).includes("NaN"), "Verlaufsfeld zeigt bei Unsicherheit ehrlich den Grund");
+  // Sensor in Prozent ohne Fassungsvermögen: Hinweis, kein Fehler
+  const hPct = H([st("sensor.zisterne_prozent", "50", { unit_of_measurement: "%", friendly_name: "Zisterne" })]); const cPct = mk(K.MangfallReachCard, { entity: "sensor.zisterne_prozent" }, hPct);
+  ok(txt(cPct).includes("Fassungsvermögen") && !html(cPct).includes('class="st-crit'), "Prozent ohne Fassungsvermögen: freundlicher Hinweis");
+  ok(K.CARDS.some((c) => c[0] === "mangfall-reach-card"), "Karte ist registriert");
+
+  // 6. Lokaler Zähler: nur lokal, „geöffnet“ höchstens einmal je 10 min, Antippen zählt, Zurücksetzen
+  const c1 = K.rcRead(); console.log("Zähler:", K.rcSummary(c1));
+  ok(c1.tapped === 6 && c1.opened === 1, "Zähler: 6× angetippt (5 Felder + 1 bei „unsicher“), 1× geöffnet: " + JSON.stringify(c1));
+  card.connectedCallback(); ok(K.rcRead().opened === 1, "geöffnet: Wiederholung innerhalb 10 min zählt nicht");
+  K.rcBump("opened", Date.now() + 11 * 60000); ok(K.rcRead().opened === 2, "geöffnet: nach 10 min wieder +1");
+  ok(/Karte geöffnet: 2× · Zahl angetippt: 6× · seit \d/.test(K.rcSummary()), "Zähler-Text für die Einstellungen: " + K.rcSummary());
+  ok(Object.keys(store).length === 1 && Object.keys(store)[0] === K.RC_KEY, "es gibt genau einen lokalen Eintrag");
+  K.rcReset(); ok(K.rcRead().opened === 0 && K.rcSummary().includes("noch nichts gezählt"), "Zähler zurücksetzen");
+}
 
 console.log(fails ? `\n${fails} FEHLER` : "\nAlle Prüfungen bestanden.");
 process.exit(fails ? 1 : 0);
