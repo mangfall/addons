@@ -12,7 +12,7 @@ globalThis.customElements = { get: (t) => defs[t], define: (t, c) => (defs[t] = 
 globalThis.CustomEvent = class { constructor(t, o) { this.type = t; Object.assign(this, o); } };
 globalThis.document = { createElement: (t) => (defs[t] ? new defs[t]() : { tag: t, addEventListener() {} }) };
 const SRC = fs.readFileSync(process.argv[2] || HERE + "../app/mangfall-cards.js", "utf8"), snap = JSON.parse(fs.readFileSync(process.argv[3] || HERE + "fixtures/haushalt.json", "utf8"));
-const names = "MangfallFlatCard MangfallHomeCard MangfallCoverCard MangfallSecurityCard MangfallCameraCard MangfallMediaCard MangfallActionsCard MangfallConsumersCard MangfallAirCard MangfallCalendarCard MangfallSystemCard aplState cleanName MangfallEnergyCard MangfallLevelCard MangfallBatteryCard MangfallEnergyHistoryCard MangfallWasteCard MangfallWeatherCard MangfallPresenceCard MangfallLightsCard MangfallVacuumCard MangfallPriceCard MangfallEvCard MangfallHeatingCard FIND ehBuild ehPrefs ehSplit ehRange priceSeries priceScale priceHours cheapest wasteFromSensor weatherSay tankSvg TANKS segLevel energySeries24 fmtL MC_VERSION CARDS MangfallReachCard MangfallReachEditor reachForecast rcBump rcRead rcReset rcSummary RC_KEY".split(" ");
+const names = "MangfallFlatCard MangfallHomeCard MangfallCoverCard MangfallSecurityCard MangfallCameraCard MangfallMediaCard MangfallActionsCard MangfallConsumersCard MangfallAirCard MangfallCalendarCard MangfallSystemCard aplState cleanName MangfallEnergyCard energyFlows MangfallLevelCard MangfallBatteryCard MangfallEnergyHistoryCard MangfallWasteCard MangfallWeatherCard MangfallPresenceCard MangfallLightsCard MangfallVacuumCard MangfallPriceCard MangfallEvCard MangfallHeatingCard FIND ehBuild ehPrefs ehSplit ehRange priceSeries priceScale priceHours cheapest wasteFromSensor weatherSay tankSvg TANKS segLevel energySeries24 fmtL MC_VERSION CARDS MangfallReachCard MangfallReachEditor reachForecast rcBump rcRead rcReset rcSummary RC_KEY".split(" ");
 (0, eval)(SRC + `\nglobalThis.__C = {${names.join(",")}};`);
 const K = globalThis.__C;
 let fails = 0; const ok = (c, m) => { if (!c) { fails++; console.log("  FEHLER:", m); } };
@@ -456,5 +456,33 @@ console.log("\n== Reicht noch (Verhaltenstest ND1) ==");
   K.rcReset(); ok(K.rcRead().opened === 0 && K.rcSummary().includes("noch nichts gezählt"), "Zähler zurücksetzen");
 }
 
+/* ---------- Energiefluss: wer liefert an wen ---------- */
+console.log("\n== Energiefluss ==");
+const near = (a, b) => Math.abs(a - b) < 0.5;
+{ // Fall des CEO: Solar 624 W, Netz 33 W Bezug, Speicher lädt netto 520 W, Haus 137 W
+  const h = K.energyFlows(624, 33, -520, 137, "house"), b = K.energyFlows(624, 33, -520, 137, "battery");
+  ok(near(h.s2h, 137) && near(h.g2b, 33) && h.own === 100, "Standardmodus: Sonne zuerst ins Haus (altes Verhalten): " + JSON.stringify(h));
+  ok(near(b.s2b, 624) && near(b.b2h, 104) && near(b.g2h, 33) && b.s2h === 0 && b.g2b === 0, "Speichermodus: Solar→Akku 624, Akku→Haus 104, Netz→Haus 33: " + JSON.stringify(b));
+  ok(near(b.own, (104 / 137) * 100), "Speichermodus: eigener Strom = Anteil aus dem Speicher");
+  const idle = K.energyFlows(600, -300, 0, 300, "battery");
+  ok(near(idle.s2h, 300) && idle.b2h === 0, "Speicher ruht: Sonne direkt ins Haus, auch im Speichermodus: " + JSON.stringify(idle));
+  const night = K.energyFlows(0, 0, 137, 137, "battery");
+  ok(near(night.b2h, 137) && night.g2h === 0, "Nachts: Speicher versorgt das Haus");
+  const bal = (x) => Math.abs(x.g2h + x.b2h + x.s2h - 137) < 0.5;
+  ok(bal(b) && bal(h), "Haus bekommt in beiden Modi genau seinen Verbrauch");
+}
+{ // fertige Karte mit den Zahlen des CEO
+  const st = (v, u = "W") => ({ state: String(v), attributes: { unit_of_measurement: u } });
+  const hass = { states: { "sensor.netz": st(33), "sensor.solar": st(624), "sensor.akku": st(-520), "sensor.soc": st(40, "%"), "sensor.haus": st(137) },
+    entities: {}, devices: {}, areas: {}, callWS: async () => ({}), callApi: async () => [], callService: async () => ({}) };
+  const cfg = { grid: "sensor.netz", solar: "sensor.solar", battery: "sensor.akku", battery_soc: "sensor.soc", home: "sensor.haus", show_today: false };
+  const text = (x) => html(x).replace(/<style>[\s\S]*?<\/style>/, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  const alt = mk(K.MangfallEnergyCard, cfg, hass); await tick();
+  const neu = mk(K.MangfallEnergyCard, { ...cfg, flow_mode: "battery" }, hass); await tick();
+  ok(/deckt das ganze Haus/.test(text(alt)), "Standard zeigt wie bisher: Sonne deckt das Haus");
+  ok(/Die Sonne lädt den Speicher, der Speicher versorgt das Haus \(104 W\) und 33 W kommen aus dem Netz/.test(text(neu)), "Speichermodus: richtiger Satz. Ist: " + text(neu).slice(0, 260));
+  ok(/Teilweise Netzstrom/.test(text(neu)) && /76/.test(text(neu)), "Speichermodus: 76 % eigener Strom, Teilweise Netzstrom");
+  console.log("  Satz (Speichermodus):", (text(neu).match(/Die Sonne lädt[^.]*/) || ["-"])[0]);
+}
 console.log(fails ? `\n${fails} FEHLER` : "\nAlle Prüfungen bestanden.");
 process.exit(fails ? 1 : 0);

@@ -805,10 +805,35 @@ function energySeries24(res, c, states, end = Date.now(), N = 288) {
   return { times, grid, solar, batt, home };
 }
 
+/* Wer liefert an wen? Alle Werte in Watt: s Solar, g Netz (+ Bezug / - Einspeisung), b Speicher (+ entlädt / - lädt), h Haus.
+   "house" (Standard): Sonne zuerst ans Haus, dann in den Speicher, Rest ins Netz.
+   "battery" (Speicher in der Mitte, z. B. Hybrid-Wechselrichter): Sonne lädt zuerst den Speicher, das Haus bekommt erst das Netz und
+   den Rest aus dem Speicher. Arbeitet der Speicher gerade kaum (unter T Watt), gilt wie bei "house" die Sonne direkt fürs Haus. */
+function energyFlows(s, g, b, h, mode, T = 15) {
+  const chg = Math.max(0, -b), dis = Math.max(0, b), exp = Math.max(0, -g);
+  let s2h, s2b, s2g, b2h, g2h, g2b;
+  if (mode === "battery" && (chg > T || dis > T)) {
+    s2h = 0;
+    g2h = Math.min(Math.max(0, g), h);
+    b2h = Math.max(0, h - g2h);
+    s2b = Math.min(s, chg + b2h);
+    g2b = Math.max(0, chg + b2h - s2b);
+    s2g = Math.min(Math.max(0, s - s2b), exp);
+  } else {
+    s2h = Math.min(s, h); let rs = s - s2h;
+    s2b = Math.min(rs, chg); rs -= s2b;
+    s2g = Math.min(rs, exp);
+    b2h = Math.min(dis, h - s2h);
+    g2h = Math.max(0, h - s2h - b2h); g2b = Math.max(0, chg - s2b);
+  }
+  const own = h > 0 ? Math.max(0, Math.min(100, ((s2h + b2h) / h) * 100)) : 100;
+  return { s2h, s2b, s2g, b2h, g2h, g2b, own };
+}
+
 class MangfallEnergyCard extends MangfallBase {
   static product = "WATT";
   static defaults = { name: "Energie", grid: "", grid_import: "", grid_export: "", solar: "", battery: "", battery_charge: "", battery_discharge: "",
-    battery_soc: "", home: "", invert_grid: false, invert_battery: false,
+    battery_soc: "", home: "", invert_grid: false, invert_battery: false, flow_mode: "house",
     solar_peak: 0, price: 0.35, feed_in: 0.079, show_today: true };
   static getStubConfig(hass) {
     const c = MangfallEnergyCard.prototype._auto({}, hass), out = {};
@@ -835,13 +860,15 @@ class MangfallEnergyCard extends MangfallBase {
             { name: "solar_peak", selector: { number: { min: 0, max: 100000, step: 100, mode: "box", unit_of_measurement: "W" } } },
             { name: "show_today", selector: { boolean: {} } } ] },
           { type: "grid", name: "", schema: [{ name: "invert_grid", selector: { boolean: {} } }, { name: "invert_battery", selector: { boolean: {} } }] },
+          { name: "flow_mode", selector: { select: { mode: "dropdown", options: [
+            { value: "house", label: "Sonne zuerst ins Haus (Standard)" }, { value: "battery", label: "Sonne zuerst in den Speicher (Hybrid-Wechselrichter)" }] } } },
           { name: "show_branding", selector: { boolean: {} } } ] },
       ],
       computeLabel: (s) => ({ grid: "Stromzähler", solar: "Solaranlage", battery: "Speicher-Leistung",
         battery_soc: "Speicher-Ladestand", grid_import: "Netzbezug", grid_export: "Einspeisung", battery_charge: "Speicher lädt mit",
         battery_discharge: "Speicher entlädt mit", home: "Hausverbrauch", name: "Name", price: "Strompreis brutto",
         feed_in: "Einspeisevergütung", solar_peak: "PV-Spitzenleistung", show_today: "Tageswerte anzeigen",
-        invert_grid: "Netz-Vorzeichen umdrehen", invert_battery: "Speicher-Vorzeichen umdrehen", show_branding: "MANGFALL-Zeichen anzeigen" }[s.name]),
+        invert_grid: "Netz-Vorzeichen umdrehen", invert_battery: "Speicher-Vorzeichen umdrehen", flow_mode: "Wohin fließt die Sonne zuerst?", show_branding: "MANGFALL-Zeichen anzeigen" }[s.name]),
       computeHelper: (s) => ({ grid: "Die Leistung am Hausanschluss, z. B. vom Shelly 3EM oder Smart Meter.",
         solar: "Was die Solaranlage gerade erzeugt (Watt).", battery_soc: "Nur mit Batteriespeicher: der Ladestand in Prozent.",
         battery: "Nur mit Batteriespeicher: Leistung mit Vorzeichen. Meldet dein Speicher Laden und Entladen getrennt, nimm die Felder darunter.",
@@ -924,15 +951,10 @@ class MangfallEnergyCard extends MangfallBase {
     const socRaw = c.battery_soc ? parseFloat(S[c.battery_soc]?.state) : NaN, soc = isNaN(socRaw) ? null : socRaw;
     const h = Math.max(0, c.home ? toWatt(S[c.home]) ?? 0 : g + s + b);
 
-    // Wer liefert an wen: Sonne zuerst ans Haus, dann in den Speicher, Rest ins Netz
+    // Wer liefert an wen (Modus "house" oder "battery", siehe energyFlows)
     const chg = Math.max(0, -b), dis = Math.max(0, b), exp = Math.max(0, -g);
-    const s2h = Math.min(s, h); let rs = s - s2h;
-    const s2b = Math.min(rs, chg); rs -= s2b;
-    const s2g = Math.min(rs, exp);
-    const b2h = Math.min(dis, h - s2h);
-    const g2h = Math.max(0, h - s2h - b2h), g2b = Math.max(0, chg - s2b);
-    const own = h > 0 ? Math.max(0, Math.min(100, ((s2h + b2h) / h) * 100)) : 100;
-    const T = 15;
+    const T = 15, mode = hasB && c.flow_mode === "battery" ? "battery" : "house";
+    const { s2h, s2b, s2g, b2h, g2h, g2b, own } = energyFlows(s, g, b, h, mode, T);
 
     let state;
     if (s2g > T || exp > T) state = { key: "ok", label: "Speist ein", icon: "mdi:transmission-tower-export" };
@@ -942,7 +964,13 @@ class MangfallEnergyCard extends MangfallBase {
 
     // Ein Satz, der sagt, was gerade passiert
     let say;
-    if (s2h + s2b + s2g > T) {
+    if (mode === "battery" && (chg > T || dis > T) && s2b > T) {
+      const q = ["Die Sonne lädt den Speicher"];
+      if (b2h > T) q.push(`der Speicher versorgt das Haus (${fmtW(b2h)})`);
+      if (s2g > T) q.push(`die Sonne speist ${fmtW(s2g)} ein`);
+      say = q.join(", ");
+      if (g2h > T) say += ` und ${fmtW(g2h)} kommen aus dem Netz`;
+    } else if (s2h + s2b + s2g > T) {
       const p = [];
       if (s2h > T) p.push(s2h >= h - T ? "deckt das ganze Haus" : `deckt ${fmt((s2h / h) * 100)} % vom Haus`);
       if (s2b > T) p.push("lädt den Speicher");
