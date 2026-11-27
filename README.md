@@ -68,7 +68,9 @@ Never put real Home Assistant data into this public repository; fixtures stay an
 
 1. Bump `MC_VERSION` in `mangfall-cards.js` and `version` in `mangfall-cards/config.yaml` (same number),
    add a line to `mangfall-cards/CHANGELOG.md`.
-2. Tag `vX.Y.Z` on `main` (CEO go first). The release workflow attaches `mangfall-cards.js` for HACS.
+2. Tag `vX.Y.Z` on `main` (CEO go first). The release workflow is parked (`tools/ci-workflows/`), so attach the file by hand:
+   `gh release create vX.Y.Z mangfall-cards/app/mangfall-cards.js` (or `gh release upload vX.Y.Z mangfall-cards/app/mangfall-cards.js` for an existing release).
+   Check that `mangfall-cards.js` is listed under the release assets. HACS and the download count need it.
 3. Copy the new file into Haglo Assist (`haglotech/addons/haglo-assist/app/cards/`) so both stay equal.
 
 ## Licence
