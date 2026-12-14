@@ -1,0 +1,127 @@
+--- /private/tmp/claude-501/s/381216959501/scratchpad/card/ha.js	2026-12-08 00:48:30
++++ /private/tmp/claude-501/s/381216959501/scratchpad/card/new.js	2026-12-08 00:54:17
+@@ -5,7 +5,7 @@
+  *         Haus auf einen Blick, Rollläden, Sicherheit, Kameras, Musik, Schnellaktionen, Verbraucher, Luftqualität, Termine, Haus-Check
+  * (c) Mangfall · MIT-Lizenz
+  */
+-const MC_VERSION = "1.5.1-jonas5";
++const MC_VERSION = "1.5.1-jonas7";
+ 
+ const fmt = (n, d = 0) =>
+   Number(n).toLocaleString("de-DE", { minimumFractionDigits: d, maximumFractionDigits: d });
+@@ -381,6 +381,10 @@
+     clip: "M16 26 Q16 16 26 16 H94 Q104 16 104 26 V134 Q104 144 94 144 H26 Q16 144 16 134 Z",
+     front: `<path d="M16 50 H104 M16 80 H104 M16 110 H104" class="rib"/><path d="M40 16 V144 M80 16 V144" class="rib v"/>
+       <rect x="28" y="8" width="16" height="9" rx="2" class="lid"/><rect x="76" y="10" width="10" height="7" rx="2" class="lid"/>` },
++  /* Stahl-Batterietanks im Keller: stehende ovale Blechtanks, mehrere verbunden – sie stehen alle gleich hoch */
++  battery: { label: "Batterietank Stahl", top: 20, bottom: 142, tx: 13,
++    clip: "M11 33 A15 15 0 0 1 41 33 V129 A15 15 0 0 1 11 129 Z M45 33 A15 15 0 0 1 75 33 V129 A15 15 0 0 1 45 129 Z M79 33 A15 15 0 0 1 109 33 V129 A15 15 0 0 1 79 129 Z",
++    front: `<path d="M26 12 H94" class="rib"/><rect x="22" y="10" width="8" height="9" rx="2" class="lid"/><rect x="56" y="10" width="8" height="9" rx="2" class="lid"/><rect x="90" y="10" width="8" height="9" rx="2" class="lid"/>` },
+ };
+ const shapeOf = (c) => (TANKS[c.shape] ? c.shape : c.medium === "oil" ? "oil" : "cistern");
+ function tankSvg(shape, pct, uid = "m", still = false) {
+@@ -468,6 +472,29 @@
+     setTimeout(() => { if (!this._form) { const w = this.shadowRoot.querySelector(".wait"); if (w) w.textContent = "Die weiteren Einstellungen erscheinen, sobald Home Assistant den Editor geladen hat. Alternativ im Code-Editor eintragen."; } }, 4000);
+   }
+ }
++
++/* Stundenwerte aus dem Verlauf: je Stunde der Wert, der zeitgewichtet in der Mitte liegt (Median). Ein Ausschlag von
++   wenigen Minuten verschwindet so, eine echte Änderung bleibt. */
++const lvHourly = (h, now = Date.now()) => {
++  if (!h || h.length < 2) return h || [];
++  const out = [];
++  let i = 0;
++  for (let k = Math.floor(h[0].t / 36e5); k * 36e5 < now; k++) {
++    const a = Math.max(k * 36e5, h[0].t), b = Math.min((k + 1) * 36e5, now), seg = [];
++    while (i + 1 < h.length && h[i + 1].t <= a) i++;
++    for (let j = i; j < h.length && h[j].t < b; j++) {
++      const s = Math.max(a, h[j].t), e = Math.min(b, j + 1 < h.length ? h[j + 1].t : now);
++      if (e > s) seg.push([h[j].l, e - s]);
++    }
++    if (!seg.length) continue;
++    seg.sort((x, y) => x[0] - y[0]);
++    const half = seg.reduce((q, x) => q + x[1], 0) / 2;
++    let acc = 0, l = seg[seg.length - 1][0];
++    for (const x of seg) { acc += x[1]; if (acc >= half) { l = x[0]; break; } }
++    out.push({ t: a, l });
++  }
++  return out;
++};
+ 
+ class MangfallLevelCard extends MangfallBase {
+   static product = "LEVEL";
+@@ -563,18 +590,25 @@
+     } catch (e) { this._history = this._history || []; this._histErr = true; this._histFetched = Date.now() - 6e5 + 3e4; }   // Fehler: in 30 s erneut
+     this._fetching = false; this._lastKey = null; this._render();
+   }
++  /* Verbrauch und Zulauf aus dem Verlauf. Ehrlich bei wenig Daten: unter 1 Tag Verlauf keine Zahl, Verbrauch je Tag und
++     Prognose erst ab 2 Tagen (perDay / inflow24 = null → „zu wenig Verlauf“). Gerechnet wird auf Stundenwerten (lvHourly),
++     damit kurze Sprünge – Einrichtung, Testmessung, Neustart – nicht als Verbrauch oder Nachtanken zählen. */
+   _stats() {
+-    const h = this._history;
+-    if (!h || h.length < 2) return null;
+-    const noise = this._config.capacity * 0.003, dayAgo = Date.now() - 864e5;
++    const raw = this._history;
++    if (!raw || raw.length < 2) return null;
++    const now = Date.now(), span = (now - raw[0].t) / 864e5;
++    if (span < 1) return { perDay: null, inflow24: null, span };
++    const h = lvHourly(raw, now), noise = this._config.capacity * 0.003, dayAgo = now - 864e5;
+     let used = 0, inflow24 = 0;
++    let ref = h.length ? h[0].l : 0;                 // gegen den letzten gezählten Stand: auch langsames Sinken summiert sich
+     for (let i = 1; i < h.length; i++) {
+-      const d = h[i].l - h[i - 1].l;
++      const d = h[i].l - ref;
+       if (Math.abs(d) < noise) continue;
++      ref = h[i].l;
+       if (d < 0) used -= d;
+       if (d > 0 && h[i].t >= dayAgo) inflow24 += d;
+     }
+-    return { perDay: used / Math.max(1, (h[h.length - 1].t - h[0].t) / 864e5), inflow24 };
++    return { perDay: span >= 2 ? used / span : null, inflow24, span };
+   }
+   _render() {
+     if (!this._config || !this._hass) return;
+@@ -590,12 +624,12 @@
+     else if (pct <= c.critical) state = { key: "crit", label: "Fast leer", icon: "mdi:alert-octagon" };
+     else if (pct <= c.low) state = { key: "low", label: "Niedrig", icon: "mdi:alert" };
+     let daysLeft = "–", daysSub = "zu wenig Verlauf", dNum = null;
+-    if (s) {
++    if (s && s.perDay !== null) {
+       if (s.perDay < c.capacity * 0.002) { daysLeft = "> 90"; daysSub = "kaum Verbrauch"; }
+       else { dNum = liters / s.perDay; daysLeft = dNum > 90 ? "> 90" : fmt(dNum); daysSub = "Prognose"; }
+     }
+     if (state.key === "ok" && dNum !== null && dNum < 7) state = { key: "low", label: "Wird knapp", icon: "mdi:alert" };
+-    const saved = c.water_price && s ? (s.perDay * 30 / 1000) * c.water_price : null;
++    const saved = c.water_price && s && s.perDay !== null ? (s.perDay * 30 / 1000) * c.water_price : null;
+     const [w1, w2] = MEDIA[c.medium] || MEDIA.water;
+ 
+     this._shell(state.key, `
+@@ -610,8 +644,8 @@
+       </div>
+       ${this._tiles([
+         { label: "Reicht noch", value: daysLeft, unit: "Tage", sub: daysSub, icon: "mdi:calendar-clock", sheet: "f" },
+-        { label: "Verbrauch", value: s ? fmtL(s.perDay) : "–", unit: "L/Tag", sub: `Ø ${c.days} Tage`, icon: "mdi:water-minus", sheet: "use" },
+-        { label: oil ? "Nachgetankt" : "Regen-Zulauf", value: s ? (s.inflow24 > 0 ? "+" + fmtL(s.inflow24) : "0") : "–", unit: "L", sub: "letzte 24 h", icon: oil ? "mdi:gas-station" : "mdi:weather-pouring", sheet: "in" },
++        { label: "Verbrauch", value: s && s.perDay !== null ? fmtL(s.perDay) : "–", unit: "L/Tag", sub: s && s.perDay !== null ? `Ø ${Math.min(c.days, Math.round(s.span))} Tage` : "zu wenig Verlauf", icon: "mdi:water-minus", sheet: "use" },
++        { label: oil ? "Nachgetankt" : "Regen-Zulauf", value: s && s.inflow24 !== null ? (s.inflow24 > 0 ? "+" + fmtL(s.inflow24) : "0") : "–", unit: "L", sub: s && s.inflow24 !== null ? "letzte 24 h" : "zu wenig Verlauf", icon: oil ? "mdi:gas-station" : "mdi:weather-pouring", sheet: "in" },
+       ])}
+       ${this._sheet ? this._sheetHtml(liters, pct, s) : this._spark()}
+       ${this._measureBtn()}`, `
+@@ -699,7 +733,8 @@
+       const W = 300, H = 72, t0 = now - days * 864e5, P = k === "p", val = (l) => (P ? (l / c.capacity) * 100 : l);
+       let t1 = now, extra = "", note = "";
+       if (k === "f") {
+-        if (!s || s.perDay < c.capacity * 0.002) note = "Kaum Verbrauch – so reicht es über 90 Tage.";
++        if (!s || s.perDay === null) note = "Noch zu wenig Verlauf für eine Prognose – ich rechne, sobald zwei Tage zusammen sind.";
++        else if (s.perDay < c.capacity * 0.002) note = "Kaum Verbrauch – so reicht es über 90 Tage.";
+         else {
+           const empty = now + (liters / s.perDay) * 864e5;
+           t1 = Math.min(empty, now + 90 * 864e5);
+@@ -734,6 +769,7 @@
+       const d = dayStart(); return +new Date(d.getFullYear(), d.getMonth(), d.getDate() - (n - 1 - i));
+     });
+     const v = new Array(n).fill(0);
++    pts = lvHourly(pts, now);
+     for (let i = 1; i < pts.length; i++) {
+       const dl = pts[i].l - pts[i - 1].l;
+       if (Math.abs(dl) < noise || (k === "use" ? dl > 0 : dl < 0)) continue;
